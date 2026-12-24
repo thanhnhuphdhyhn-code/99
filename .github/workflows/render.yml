@@ -1,0 +1,120 @@
+name: Render phim Hat xi
+
+on:
+  workflow_dispatch:
+    inputs:
+      so_may:
+        description: "So may chay song song (1-20)"
+        default: "20"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  chia:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      may: ${{ steps.chia.outputs.may }}
+      n: ${{ steps.chia.outputs.n }}
+      khung: ${{ steps.chia.outputs.khung }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Kiem tra goi va chia khung
+        id: chia
+        env:
+          SO_MAY: ${{ inputs.so_may }}
+        run: |
+          set -euo pipefail
+          [ -f project.zip ] || { echo "::error::Khong thay project.zip o thu muc goc cua repo"; exit 1; }
+          unzip -q -o project.zip
+          python3 - <<'PY'
+          import json, os, sys
+          n = os.environ["SO_MAY"].strip()
+          n = max(1, min(20, int(n))) if n.isdigit() else 20
+          p = json.load(open("project/phim.json", encoding="utf8"))
+          thieu = [f for f in p["tep"] if not os.path.exists("project/" + f)]
+          if thieu:
+              sys.exit("::error::project.zip thieu tep: " + ", ".join(thieu))
+          F = p["khung"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"may={json.dumps(list(range(n)))}\nn={n}\nkhung={F}\n")
+          print(F, "khung,", n, "may, moi may khoang", F // n, "khung")
+          PY
+
+  ve:
+    needs: chia
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        i: ${{ fromJSON(needs.chia.outputs.may) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Cai dat
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1
+          unzip -q -o project.zip
+          pip install -q -r project/requirements.txt
+          if ! python -m playwright install --with-deps chromium; then
+            echo "Khong tai duoc Chromium, dung Chrome co san tren may"
+            echo "CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          fi
+      - name: Ve doan ${{ matrix.i }}
+        env:
+          I: ${{ matrix.i }}
+          N: ${{ needs.chia.outputs.n }}
+          F: ${{ needs.chia.outputs.khung }}
+        run: |
+          set -euo pipefail
+          A=$(( F * I / N )); B=$(( F * (I + 1) / N ))
+          TEN=$(printf 'doan_%02d.mp4' "$I")
+          mkdir -p doan
+          echo "May $I ve khung $A den $((B - 1))"
+          python project/render.py frames "$A" "$B" "doan/$TEN" --jobs "$(nproc)" \
+            || { echo "Thu lai lan 2"; python project/render.py frames "$A" "$B" "doan/$TEN" --jobs 2; }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: doan-${{ matrix.i }}
+          path: doan/*.mp4
+          if-no-files-found: error
+          retention-days: 3
+
+  ghep:
+    needs: [chia, ve]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: doan-*
+          path: doan
+          merge-multiple: true
+      - name: Ghep, gan tieng, dem khung
+        env:
+          N: ${{ needs.chia.outputs.n }}
+          F: ${{ needs.chia.outputs.khung }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          unzip -q -o project.zip
+          pip install -q -r project/requirements.txt
+          python project/ghep.py doan "$N" "$F" ca-truong-so-ban.mp4
+      - uses: actions/upload-artifact@v6
+        with:
+          name: phim-hoan-chinh
+          path: ca-truong-so-ban.mp4
+          if-no-files-found: error
